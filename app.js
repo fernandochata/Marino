@@ -1,9 +1,14 @@
+import { createClient } from 'https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/+esm';
+
 /**
  * Configuración y Estado de la Aplicación
  */
+const SUPABASE_URL = 'https://svrrfmfyowrtbhkvzgbf.supabase.co/rest/v1/';
+const SUPABASE_ANON_KEY = 'sb_publishable__kOGWnktNG8H8KrjmrP7ig_hK0nfr1r';
+
+const supabase = createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
 const STORAGE_KEY = 'locales_pedidos_v2';
 
-// Estructura inicial por defecto con 6 locales
 function getDefaultState() {
     return {
         activeTab: 'local-1', // 'local-1' .. 'local-6' | 'consolidado'
@@ -70,28 +75,73 @@ const renameForm = document.getElementById('rename-form');
 const renameInput = document.getElementById('rename-input');
 
 /**
- * Inicialización segura de estado desde localStorage
+ * Caché local + Sincronización con Supabase
  */
-function loadState() {
+function loadLocalCache() {
     try {
         const raw = localStorage.getItem(STORAGE_KEY);
         if (raw) {
             const parsed = JSON.parse(raw);
             if (parsed && Array.isArray(parsed.stores) && parsed.stores.length === 6) {
-                appState = parsed;
+                appState.activeTab = parsed.activeTab || 'local-1';
+                appState.stores = parsed.stores;
             }
         }
     } catch (e) {
-        console.warn('localStorage no disponible, operando en memoria:', e);
+        console.warn('localStorage no disponible:', e);
     }
 }
 
-function saveState() {
+function saveLocalCache() {
     try {
         localStorage.setItem(STORAGE_KEY, JSON.stringify(appState));
     } catch (e) {
-        console.warn('No se pudo guardar en localStorage:', e);
+        console.warn('No se pudo guardar caché local:', e);
     }
+}
+
+async function syncFromSupabase() {
+    const [{ data: storesData, error: storesError }, { data: itemsData, error: itemsError }] = await Promise.all([
+        supabase.from('locales').select('*').order('sort_order', { ascending: true }),
+        supabase.from('pedido_items').select('*').order('created_at', { ascending: true })
+    ]);
+
+    if (storesError || itemsError) {
+        console.error('Error sincronizando con Supabase:', storesError || itemsError);
+        showToast('Sin conexión con Supabase, mostrando caché local', 'error');
+        return;
+    }
+
+    const baseStores = getDefaultState().stores;
+    const mappedStores = (storesData && storesData.length > 0 ? storesData : baseStores).map(s => ({
+        id: s.id,
+        name: s.name,
+        items: []
+    }));
+
+    // Asegurar siempre 6 locales ordenados
+    for (const defStore of baseStores) {
+        if (!mappedStores.some(s => s.id === defStore.id)) {
+            mappedStores.push({ id: defStore.id, name: defStore.name, items: [] });
+        }
+    }
+    mappedStores.sort((a, b) => a.id.localeCompare(b.id));
+
+    for (const item of (itemsData || [])) {
+        const targetStore = mappedStores.find(s => s.id === item.store_id);
+        if (targetStore) {
+            targetStore.items.push({
+                id: item.id,
+                name: item.name,
+                qty: Number(item.qty),
+                unit: item.unit
+            });
+        }
+    }
+
+    appState.stores = mappedStores;
+    saveLocalCache();
+    render();
 }
 
 function getActiveStore() {
@@ -134,21 +184,15 @@ function showToast(message, type = 'success') {
     }, 2400);
 }
 
-/**
- * Relleno rápido desde los chips inferiores del formulario
- */
 window.quickFill = function(article, unit) {
     itemNameInput.value = article;
     itemUnitSelect.value = unit;
     itemQtyInput.focus();
 };
 
-/**
- * Eventos principales
- */
 function setupEvents() {
     // Agregar artículo al local actual
-    addItemForm.addEventListener('submit', (e) => {
+    addItemForm.addEventListener('submit', async (e) => {
         e.preventDefault();
         if (appState.activeTab === 'consolidado') return;
 
@@ -163,20 +207,31 @@ function setupEvents() {
         }
 
         const store = getActiveStore();
-        store.items.push({
-            id: generateId(),
-            name,
-            qty,
-            unit
-        });
+        const newItem = { id: generateId(), name, qty, unit };
 
+        store.items.push(newItem);
         editingInline = null;
-        saveState();
+        saveLocalCache();
         render();
 
         itemNameInput.value = '';
         itemQtyInput.value = '';
         itemNameInput.focus();
+
+        const { error } = await supabase.from('pedido_items').insert([{
+            id: newItem.id,
+            store_id: store.id,
+            name: newItem.name,
+            qty: newItem.qty,
+            unit: newItem.unit
+        }]);
+
+        if (error) {
+            console.error('Error al insertar en Supabase:', error);
+            showToast('Error al guardar en Supabase', 'error');
+            return;
+        }
+
         showToast(`Agregado a ${store.name}`);
     });
 
@@ -185,19 +240,29 @@ function setupEvents() {
         const store = getActiveStore();
         if (store.items.length === 0) return;
 
-        openConfirm(`¿Vaciar todos los productos de ${store.name}?`, () => {
+        openConfirm(`¿Vaciar todos los productos de ${store.name}?`, async () => {
             store.items = [];
             editingInline = null;
-            saveState();
+            saveLocalCache();
             render();
+
+            const { error } = await supabase
+                .from('pedido_items')
+                .delete()
+                .eq('store_id', store.id);
+
+            if (error) {
+                console.error('Error al vaciar en Supabase:', error);
+                showToast('Error al vaciar en Supabase', 'error');
+                return;
+            }
+
             showToast(`Lista de ${store.name} vaciada`);
         });
     });
 
-    // Copiar lista al portapapeles (Local actual o Resumen Total)
     btnCopyWhatsapp.addEventListener('click', copyToClipboard);
 
-    // Renombrar local (tanto por botón como haciendo clic en el título)
     const openRenameModal = () => {
         const store = getActiveStore();
         renameInput.value = store.name;
@@ -209,40 +274,68 @@ function setupEvents() {
     btnRenameStore.addEventListener('click', openRenameModal);
     activeStoreTitle.addEventListener('click', openRenameModal);
 
-    renameForm.addEventListener('submit', (e) => {
+    renameForm.addEventListener('submit', async (e) => {
         e.preventDefault();
         const newName = renameInput.value.trim();
         if (!newName) return;
         const store = getActiveStore();
         store.name = newName;
-        saveState();
+        saveLocalCache();
         closeRenameModal();
         render();
+
+        const { error } = await supabase
+            .from('locales')
+            .update({ name: newName })
+            .eq('id', store.id);
+
+        if (error) {
+            console.error('Error renombrando local:', error);
+            showToast('Error al actualizar en Supabase', 'error');
+            return;
+        }
+
         showToast('Nombre actualizado');
     });
 
     document.getElementById('rename-close').addEventListener('click', closeRenameModal);
     document.getElementById('rename-cancel').addEventListener('click', closeRenameModal);
 
-    // Confirmación modal
     modalCancel.addEventListener('click', closeConfirm);
     modalConfirm.addEventListener('click', () => {
         if (confirmCallback) confirmCallback();
         closeConfirm();
     });
 
-    // Restaurar ejemplos
+    // Restaurar ejemplos iniciales en Supabase
     btnResetDemo.addEventListener('click', () => {
-        openConfirm('¿Restaurar los 6 locales con los datos de ejemplo iniciales? Se reemplazarán las listas actuales.', () => {
-            appState = getDefaultState();
+        openConfirm('¿Restaurar los 6 locales con los datos de ejemplo iniciales? Se reemplazarán las listas actuales.', async () => {
+            const defaultState = getDefaultState();
+            appState.stores = defaultState.stores;
             editingInline = null;
-            saveState();
+            saveLocalCache();
             render();
+
+            await supabase.from('pedido_items').delete().neq('id', '');
+            for (const s of defaultState.stores) {
+                await supabase.from('locales').upsert({ id: s.id, name: s.name });
+                if (s.items.length > 0) {
+                    await supabase.from('pedido_items').insert(
+                        s.items.map(i => ({
+                            id: i.id,
+                            store_id: s.id,
+                            name: i.name,
+                            qty: i.qty,
+                            unit: i.unit
+                        }))
+                    );
+                }
+            }
+
             showToast('Datos restaurados');
         });
     });
 
-    // Cerrar modales con Escape
     document.addEventListener('keydown', (e) => {
         if (e.key === 'Escape') {
             closeConfirm();
@@ -251,9 +344,6 @@ function setupEvents() {
     });
 }
 
-/**
- * Renderiza las 6 pestañas de locales + pestaña Resumen Total
- */
 function renderTabs() {
     tabsContainer.innerHTML = '';
 
@@ -266,7 +356,7 @@ function renderTabs() {
         btn.onclick = () => {
             editingInline = null;
             appState.activeTab = store.id;
-            saveState();
+            saveLocalCache();
             render();
         };
 
@@ -289,19 +379,17 @@ function renderTabs() {
         tabsContainer.appendChild(btn);
     });
 
-    // Separador visual
     const divider = document.createElement('div');
     divider.className = 'w-px h-5 bg-slate-300 mx-1';
     tabsContainer.appendChild(divider);
 
-    // Pestaña Resumen Total
     const isSummaryActive = appState.activeTab === 'consolidado';
     const summaryBtn = document.createElement('button');
     summaryBtn.type = 'button';
     summaryBtn.onclick = () => {
         editingInline = null;
         appState.activeTab = 'consolidado';
-        saveState();
+        saveLocalCache();
         render();
     };
     summaryBtn.className = `px-3.5 py-2 rounded-xl text-xs sm:text-sm font-medium flex items-center gap-1.5 transition-all cursor-pointer ${
@@ -316,9 +404,6 @@ function renderTabs() {
     tabsContainer.appendChild(summaryBtn);
 }
 
-/**
- * Renderiza la planilla limpia de productos del local activo
- */
 function renderStoreView() {
     const store = getActiveStore();
     activeStoreTitle.textContent = store.name;
@@ -343,7 +428,6 @@ function renderStoreView() {
         const li = document.createElement('li');
         li.className = 'group flex items-center justify-between gap-2 sm:gap-3 p-3.5 sm:px-5 bg-white hover:bg-slate-50/70 transition-colors';
 
-        // Bloque izquierdo: Número de fila + Nombre del producto (editable al hacer clic)
         const leftHtml = `
             <div class="flex items-center gap-3 min-w-0 flex-1">
                 <span class="w-6 text-xs font-semibold text-slate-400 text-right tabular-nums shrink-0">${index + 1}.</span>
@@ -362,7 +446,6 @@ function renderStoreView() {
             </div>
         `;
 
-        // Bloque derecho: Etiqueta de Cantidad/Unidad (editable inline al hacer clic) + Eliminar
         const unitOptions = AVAILABLE_UNITS.map(u =>
             `<option value="${u}" ${u === item.unit ? 'selected' : ''}>${u}</option>`
         ).join('');
@@ -400,7 +483,6 @@ function renderStoreView() {
         itemsContainer.appendChild(li);
     });
 
-    // Enfocar automáticamente el campo activo en edición inline
     if (editingInline) {
         if (editingInline.field === 'qty') {
             const qtyEl = document.getElementById(`inline-qty-input-${editingInline.id}`);
@@ -418,9 +500,6 @@ function renderStoreView() {
     }
 }
 
-/**
- * Renderiza la suma consolidada de todos los productos en los 6 locales
- */
 function renderConsolidatedView() {
     const totalsMap = new Map();
 
@@ -469,9 +548,6 @@ function renderConsolidatedView() {
     });
 }
 
-/**
- * Acciones sobre ítems y Edición en Línea (Inline)
- */
 window.startInlineEdit = function(id, field) {
     editingInline = { id, field };
     render();
@@ -496,7 +572,7 @@ window.handleInlineQtyBlur = function(event, id) {
     saveInlineQty(id);
 };
 
-window.saveInlineQty = function(id) {
+window.saveInlineQty = async function(id) {
     if (!editingInline || editingInline.id !== id || editingInline.field !== 'qty') return;
 
     const qtyEl = document.getElementById(`inline-qty-input-${id}`);
@@ -513,11 +589,22 @@ window.saveInlineQty = function(id) {
         store.items = store.items.map(item =>
             item.id === id ? { ...item, qty: newQty, unit: newUnit } : item
         );
-        saveState();
+        saveLocalCache();
+        render();
+
+        const { error } = await supabase
+            .from('pedido_items')
+            .update({ qty: newQty, unit: newUnit })
+            .eq('id', id);
+
+        if (error) {
+            console.error('Error actualizando cantidad/unidad:', error);
+            showToast('Error al actualizar en Supabase', 'error');
+        }
     } else {
         showToast('La cantidad debe ser mayor a 0', 'error');
+        render();
     }
-    render();
 };
 
 window.handleInlineNameKey = function(event, id) {
@@ -531,7 +618,7 @@ window.handleInlineNameKey = function(event, id) {
     }
 };
 
-window.saveInlineName = function(id) {
+window.saveInlineName = async function(id) {
     if (!editingInline || editingInline.id !== id || editingInline.field !== 'name') return;
 
     const nameEl = document.getElementById(`inline-name-input-${id}`);
@@ -545,18 +632,40 @@ window.saveInlineName = function(id) {
         store.items = store.items.map(item =>
             item.id === id ? { ...item, name: newName } : item
         );
-        saveState();
+        saveLocalCache();
+        render();
+
+        const { error } = await supabase
+            .from('pedido_items')
+            .update({ name: newName })
+            .eq('id', id);
+
+        if (error) {
+            console.error('Error actualizando nombre:', error);
+            showToast('Error al actualizar en Supabase', 'error');
+        }
+    } else {
+        render();
     }
-    render();
 };
 
-window.deleteItem = function(id) {
+window.deleteItem = async function(id) {
     if (editingInline && editingInline.id === id) editingInline = null;
     const store = getActiveStore();
     store.items = store.items.filter(item => item.id !== id);
-    saveState();
+    saveLocalCache();
     render();
     showToast('Producto eliminado');
+
+    const { error } = await supabase
+        .from('pedido_items')
+        .delete()
+        .eq('id', id);
+
+    if (error) {
+        console.error('Error eliminando producto:', error);
+        showToast('Error al eliminar en Supabase', 'error');
+    }
 };
 
 function closeRenameModal() {
@@ -577,9 +686,6 @@ function closeConfirm() {
     confirmCallback = null;
 }
 
-/**
- * Copiar lista formateada al portapapeles
- */
 function copyToClipboard() {
     let textToCopy = '';
 
@@ -634,9 +740,6 @@ function copyToClipboard() {
     }
 }
 
-/**
- * Función principal de renderizado que coordina pestañas, vistas e iconos
- */
 function render() {
     renderTabs();
 
@@ -655,9 +758,9 @@ function render() {
     }
 }
 
-// Arrancar aplicación al cargar el DOM
-document.addEventListener('DOMContentLoaded', () => {
-    loadState();
+document.addEventListener('DOMContentLoaded', async () => {
+    loadLocalCache();
     setupEvents();
     render();
+    await syncFromSupabase();
 });
